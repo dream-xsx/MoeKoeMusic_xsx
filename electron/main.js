@@ -13,6 +13,7 @@ import customTrayMenuService from './services/customTrayMenuService.js';
 import { setupDesktopShortcutIcon } from './services/desktopShortcutIcon.js';
 import { openLogPath, exportLog } from './services/logHelper.js';
 import { registerKuGouApiHandler } from './services/kugouApiService.js';
+import { registerLocalMusicService } from './services/localMusicService.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { t } from './language/i18n.js';
@@ -55,6 +56,7 @@ app.on('ready', async () => {
         await initializeExtensions();
 
         registerKuGouApiHandler();
+        registerLocalMusicService();
         mainWindow = createWindow();
         createTray(mainWindow);
         customTrayMenuService.init(() => mainWindow, getTray);

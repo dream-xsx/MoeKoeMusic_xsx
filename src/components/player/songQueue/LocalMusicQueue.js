@@ -1,17 +1,17 @@
 import { toRaw } from 'vue';
-import { parseBlob } from 'music-metadata';
+import { getLocalMusicApi, toLocalMusicUrl } from '@/utils/localMusic';
 
 const getLocalSongHash = (item) => {
     if (item.hash) return item.hash;
-    if (!item.file) return '';
-    return `local_${item.name}_${item.file.size}_${item.file.lastModified}`;
+    if (!item.filePath) return '';
+    return `local_${item.name}_${item.size ?? ''}_${item.lastModified ?? ''}`;
 };
 
-const isLocalFile = (file) => typeof Blob !== 'undefined' && toRaw(file) instanceof Blob;
+const isLocalBlob = (value) => typeof Blob !== 'undefined' && toRaw(value) instanceof Blob;
 
 const getLocalSongCover = (item) => {
     const coverBlob = toRaw(item.coverBlob);
-    if (isLocalFile(coverBlob) && coverBlob.size > 0) {
+    if (isLocalBlob(coverBlob) && coverBlob.size > 0) {
         return URL.createObjectURL(coverBlob);
     }
     return item.cover || item.img || './assets/images/ico.png';
@@ -68,62 +68,63 @@ const putLocalStoreItem = async (item) => {
     });
 };
 
-const saveLocalSongHandle = async (hash, item) => {
-    const handle = toRaw(item.handle);
-    if (!hash || !handle || typeof handle.getFile !== 'function') return;
+// 记录 hash -> 本地文件绝对路径，队列中缺少 filePath 时回查（例如旧版队列数据）
+const saveLocalSongRecord = async (hash, item) => {
+    const filePath = item?.filePath;
+    if (!hash || !filePath) return;
 
     try {
         await putLocalStoreItem({
             id: `${LOCAL_SONG_KEY_PREFIX}${hash}`,
             hash,
-            handle,
+            filePath,
             name: item.name,
+            lyricPath: item.lyricPath || null,
+            lyricFormat: item.lyricFormat || null,
             timestamp: Date.now()
         });
     } catch (error) {
-        console.error('[SongQueue] 保存本地歌曲句柄失败:', error);
+        console.error('[SongQueue] 保存本地歌曲路径失败:', error);
     }
 };
 
-const getFileFromHandle = async (handle, shouldRequestPermission = true) => {
-    const rawHandle = toRaw(handle);
-    if (!rawHandle || typeof rawHandle.getFile !== 'function') return null;
-
-    if (typeof rawHandle.queryPermission === 'function') {
-        const permission = await rawHandle.queryPermission({ mode: 'read' });
-        if (permission !== 'granted') {
-            if (!shouldRequestPermission) return null;
-            const nextPermission = await rawHandle.requestPermission({ mode: 'read' });
-            if (nextPermission !== 'granted') return null;
-        }
-    }
-
-    return rawHandle.getFile();
-};
-
-const resolveLocalSongFile = async (item, hash, shouldRequestPermission = true) => {
-    const file = toRaw(item.file);
-    if (isLocalFile(file)) return file;
-
-    const handleFile = await getFileFromHandle(item.handle, shouldRequestPermission);
-    if (handleFile) return handleFile;
-
+const getStoredLocalSong = async (hash) => {
+    if (!hash) return null;
     try {
-        const storedSong = await getLocalStoreItem(`${LOCAL_SONG_KEY_PREFIX}${hash}`);
-        return await getFileFromHandle(storedSong?.handle, shouldRequestPermission);
+        return await getLocalStoreItem(`${LOCAL_SONG_KEY_PREFIX}${hash}`);
     } catch (error) {
-        console.error('[SongQueue] 读取本地歌曲句柄失败:', error);
+        console.error('[SongQueue] 读取本地歌曲路径失败:', error);
         return null;
     }
 };
 
-const readLocalSongCover = async (file) => {
-    try {
-        const metadata = await parseBlob(file);
-        const picture = metadata.common.picture?.[0];
-        if (!picture) return './assets/images/ico.png';
+const resolveLocalTrackPath = async (item, hash) => {
+    if (item?.filePath) return item.filePath;
+    const storedSong = await getStoredLocalSong(hash);
+    return storedSong?.filePath || null;
+};
 
-        const blob = new Blob([picture.data], { type: picture.format });
+const isLocalTrackAvailable = async (filePath) => {
+    const api = getLocalMusicApi();
+    if (!api || !filePath) return false;
+    try {
+        const result = await api.statFile(filePath);
+        return !!result?.exists;
+    } catch (error) {
+        console.error('[SongQueue] 检查本地歌曲文件失败:', error);
+        return false;
+    }
+};
+
+const readLocalSongCover = async (filePath) => {
+    const api = getLocalMusicApi();
+    if (!api || !filePath) return './assets/images/ico.png';
+    try {
+        const metadata = await api.readMetadata(filePath);
+        const picture = metadata?.cover;
+        if (!picture?.data) return './assets/images/ico.png';
+
+        const blob = new Blob([picture.data], { type: picture.format || 'image/jpeg' });
         return URL.createObjectURL(blob);
     } catch (error) {
         console.error('[SongQueue] 读取本地歌曲封面失败:', error);
@@ -149,9 +150,13 @@ const getLocalTrackRecord = async (cacheKey) => {
     }
 };
 
+const getTrackCacheKey = (hash) => {
+    return hash.startsWith(LOCAL_SONG_HASH_PREFIX) ? hash.slice(LOCAL_SONG_HASH_PREFIX.length) : hash;
+};
+
 // 解码歌词文件内容：优先 UTF-8，失败时回退 GBK（常见于中文 LRC）
 const decodeLyricBuffer = (buffer) => {
-    const bytes = new Uint8Array(buffer);
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
         return new TextDecoder('utf-8').decode(bytes.subarray(3));
     }
@@ -178,34 +183,28 @@ const getLocalSongLyrics = async (localItem) => {
         if (!localItem) return null;
         const hash = getLocalSongHash(localItem);
         if (!hash) return null;
-        const cacheKey = hash.startsWith(LOCAL_SONG_HASH_PREFIX) ? hash.slice(LOCAL_SONG_HASH_PREFIX.length) : hash;
+        const cacheKey = getTrackCacheKey(hash);
 
-        let lyricHandle = toRaw(localItem.lyricHandle) || null;
+        let lyricPath = localItem.lyricPath || null;
         let lyricFormat = localItem.lyricFormat || '';
 
-        if (!lyricHandle) {
+        if (!lyricPath) {
             const track = await getLocalTrackRecord(cacheKey);
-            lyricHandle = toRaw(track?.lyricHandle) || null;
+            lyricPath = track?.lyricPath || null;
             lyricFormat = track?.lyricFormat || lyricFormat;
         }
-        if (!lyricHandle) return null;
+        if (!lyricPath) return null;
 
-        let lyricFile = await getFileFromHandle(lyricHandle, false);
-        if (!lyricFile) {
-            // 权限尚未授予时再尝试请求一次
-            try {
-                lyricFile = await getFileFromHandle(lyricHandle, true);
-            } catch (error) {
-                lyricFile = null;
-            }
-        }
-        if (!lyricFile) return null;
+        const api = getLocalMusicApi();
+        if (!api) return null;
+        const result = await api.readFile(lyricPath);
+        if (!result?.ok || !result.data) return null;
 
-        const text = decodeLyricBuffer(await lyricFile.arrayBuffer());
+        const text = decodeLyricBuffer(result.data);
         if (!text.trim()) return null;
 
-        const format = String(lyricFormat || lyricFile.name || '').toLowerCase().includes('krc') ? 'KRC' : 'LRC';
-        return { format, text, fileName: lyricFile.name };
+        const format = String(lyricFormat || lyricPath || '').toLowerCase().includes('krc') ? 'KRC' : 'LRC';
+        return { format, text, fileName: result.name || lyricPath };
     } catch (error) {
         console.error('[SongQueue] 读取本地歌词失败:', error);
         return null;
@@ -213,14 +212,24 @@ const getLocalSongLyrics = async (localItem) => {
 };
 
 export default function useLocalMusicQueue(t, musicQueueStore, currentSong, timeoutId) {
+    // 恢复本地歌曲封面：优先使用扫描缓存里的封面，其次通过主进程重新解析音频文件
     const restoreLocalSongCover = async (localItem) => {
         const localHash = getLocalSongHash(localItem);
         if (!localHash) return '';
 
-        const localFile = await resolveLocalSongFile(localItem, localHash, false);
-        if (!localFile) return '';
+        try {
+            const track = await getLocalTrackRecord(getTrackCacheKey(localHash));
+            const cachedCover = toRaw(track?.coverBlob);
+            if (isLocalBlob(cachedCover) && cachedCover.size > 0) {
+                return URL.createObjectURL(cachedCover);
+            }
+        } catch (error) {
+            console.warn('[SongQueue] 读取本地封面缓存失败:', error);
+        }
 
-        return readLocalSongCover(localFile);
+        const filePath = await resolveLocalTrackPath(localItem, localHash);
+        if (!filePath) return '';
+        return readLocalSongCover(filePath);
     };
 
     // 添加本地音乐到队列并播放
@@ -236,15 +245,18 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
 
         try {
             clearTimeout(timeoutId.value);
-            const hasCurrentFile = isLocalFile(localItem.file);
-            const localFile = await resolveLocalSongFile(localItem, localHash);
-            if (!localFile) return { error: true };
-            await saveLocalSongHandle(localHash, localItem);
-            const hasCachedCover = isLocalFile(localItem.coverBlob) || localItem.coverState === 'none';
-            const localCover = hasCurrentFile || hasCachedCover
+            const filePath = await resolveLocalTrackPath(localItem, localHash);
+            if (!filePath || !(await isLocalTrackAvailable(filePath))) {
+                console.warn('[SongQueue] 本地音乐文件不存在或无法访问:', filePath || localItem.name);
+                return { error: true, shouldPlayNext: true };
+            }
+            await saveLocalSongRecord(localHash, { ...localItem, filePath });
+
+            const hasInlineCover = isLocalBlob(localItem.coverBlob) || localItem.coverState === 'none';
+            const localCover = hasInlineCover
                 ? getLocalSongCover(localItem)
-                : await readLocalSongCover(localFile);
-            
+                : (await restoreLocalSongCover({ ...localItem, filePath })) || './assets/images/ico.png';
+
             // 设置当前歌曲信息
             currentSong.value.author = localItem.author || '未知艺术家';
             currentSong.value.name = localItem.displayName || localItem.name;
@@ -252,9 +264,10 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
             currentSong.value.hash = localHash;
             currentSong.value.qualityLabel = '';
             currentSong.value.qualityOptions = [];
+            currentSong.value.filePath = filePath;
 
-            // 创建本地文件的 URL
-            const url = URL.createObjectURL(localFile);
+            // 生成 localmusic:// 播放地址（主进程流式读取，支持 Range 拖动）
+            const url = toLocalMusicUrl(filePath);
             currentSong.value.url = url;
             console.log('[SongQueue] 创建本地音乐URL:', url);
 
@@ -268,8 +281,9 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
                 timeLength: localItem.timelen || (localItem.duration * 1000) || localItem.timeLength || 0,
                 url: url,
                 isLocal: true,
-                file: localFile,
-                handle: localItem.handle
+                filePath,
+                lyricPath: localItem.lyricPath || null,
+                lyricFormat: localItem.lyricFormat || null
             };
 
             // 根据是否需要重置播放位置
@@ -311,7 +325,7 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
     // 批量添加本地音乐到播放列表
     const addLocalPlaylistToQueue = async (localSongs, append = false) => {
         console.log('[SongQueue] 添加本地播放列表:', localSongs.length, '首歌曲');
-        
+
         try {
             let queueSongs = [];
             if (!append) {
@@ -319,7 +333,7 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
             } else {
                 queueSongs = [...musicQueueStore.queue];
             }
-            
+
             const addedHashes = new Set(queueSongs.map(song => song.hash));
             const newSongs = [];
             for (const item of localSongs) {
@@ -327,9 +341,9 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
                 if (!localHash || addedHashes.has(localHash)) continue;
                 addedHashes.add(localHash);
 
-                const localFile = await resolveLocalSongFile(item, localHash);
-                if (!localFile) continue;
-                await saveLocalSongHandle(localHash, item);
+                const filePath = await resolveLocalTrackPath(item, localHash);
+                if (!filePath || !(await isLocalTrackAvailable(filePath))) continue;
+                await saveLocalSongRecord(localHash, { ...item, filePath });
 
                 const localSong = {
                     id: queueSongs.length + newSongs.length + 1,
@@ -340,12 +354,13 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
                     timeLength: item.timelen || (item.duration * 1000) || item.timeLength || 0,
                     url: item.url || '',
                     isLocal: true,
-                    file: localFile,
-                    handle: item.handle
+                    filePath,
+                    lyricPath: item.lyricPath || null,
+                    lyricFormat: item.lyricFormat || null
                 };
                 newSongs.push(localSong);
             }
-            
+
             // 添加到队列
             if (append) {
                 musicQueueStore.queue = [...queueSongs, ...newSongs].map((song, index) => ({
@@ -355,7 +370,7 @@ export default function useLocalMusicQueue(t, musicQueueStore, currentSong, time
             } else {
                 musicQueueStore.queue = newSongs;
             }
-            
+
             return newSongs;
         } catch (error) {
             console.error('[SongQueue] 添加本地播放列表失败:', error);

@@ -52,6 +52,15 @@ const moekoeAPI = {
         openMiniPlayer: () => ipcRenderer.send('open-mini-player'),
         closeMiniPlayer: () => ipcRenderer.send('close-mini-player'),
         toggleMiniPlayer: () => ipcRenderer.send('toggle-mini-player'),
+        // 本地音乐（主进程原生 fs 读取，绕开 File System Access API 的易失授权）
+        localMusic: {
+            selectFolder: () => ipcRenderer.invoke('local-music:select-folder'),
+            scanFolder: (folderPath) => ipcRenderer.invoke('local-music:scan-folder', folderPath),
+            readMetadata: (filePath) => ipcRenderer.invoke('local-music:read-metadata', filePath),
+            readFile: (filePath) => ipcRenderer.invoke('local-music:read-file', filePath),
+            statFile: (filePath) => ipcRenderer.invoke('local-music:stat-file', filePath),
+            forgetFolder: (folderPath) => ipcRenderer.invoke('local-music:forget-folder', folderPath),
+        },
     },
     kugouapi: {
         generateNewDevice: () => ipcRenderer.invoke('kugouapi:generate-new-device'),

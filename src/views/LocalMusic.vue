@@ -11,7 +11,7 @@
                     <div class="folder-info" v-if="currentFolder">
                         <div class="folder-path">
                             <i class="fas fa-folder"></i>
-                            <span>{{ currentFolder.name }}</span>
+                            <span :title="currentFolder.path">{{ currentFolder.name }}</span>
                         </div>
                     </div>
                     <div class="description">这里存放着你授权的文件夹中的歌曲（支持 MP3、FLAC、WAV、AAC、OGG、M4A 等格式），并会自动加载同名的 .krc / .lrc 歌词文件（krc 优先）</div>
@@ -28,8 +28,8 @@
                             </button>
                             <div class="folder-history-menu" v-if="isFolderHistoryVisible">
                                 <div v-for="folder in folderHistory" :key="folder.id" class="folder-history-item"
-                                    :class="{ active: currentFolder?.name === folder.name }">
-                                    <button class="folder-history-name" @click="switchFolder(folder)" :title="folder.name">
+                                    :class="{ active: currentFolder?.path === folder.path }">
+                                    <button class="folder-history-name" @click="switchFolder(folder)" :title="folder.path">
                                         <i class="fas fa-folder"></i>
                                         <span>{{ folder.name }}</span>
                                     </button>
@@ -183,12 +183,12 @@
 </template>
 
 <script setup>
-import { ref, shallowRef, onMounted, onBeforeUnmount, computed, toRaw, nextTick } from 'vue';
+import { ref, shallowRef, onMounted, onBeforeUnmount, computed, nextTick } from 'vue';
 import { RecycleScroller } from 'vue3-virtual-scroller';
 import CommonSkeleton from '../components/CommonSkeleton.vue';
 import PageScrollbar from '../components/PageScrollbar.vue';
 import BackToTop from '../components/BackToTop.vue';
-import { parseBlob } from 'music-metadata';
+import { getLocalMusicApi, requireLocalMusicApi } from '@/utils/localMusic';
 import { useStickyDetailHeader } from '@/composables/useStickyDetailHeader';
 
 // Props
@@ -223,14 +223,11 @@ const sortOrder = ref('asc');
 
 // 列表模式状态
 const listMode = ref(localStorage.getItem('localMusicListMode') || 'list');
-
-// 支持的音乐文件格式
-const supportedFormats = ['.mp3', '.flac', '.wav', '.aac', '.ogg', '.m4a', '.wma'];
 const DEFAULT_COVER = './assets/images/ico.png';
 
-// IndexedDB 相关
+// IndexedDB 相关（v3：文件夹/歌曲记录由 FileSystemHandle 改为绝对路径）
 const DB_NAME = 'LocalMusicDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'folderHandles';
 const TRACK_STORE_NAME = 'musicTracks';
 const TRACK_FOLDER_INDEX = 'folderId';
@@ -282,6 +279,11 @@ const initDB = () => {
 
         request.onupgradeneeded = (event) => {
             const db = event.target.result;
+            // v3：旧版存的是 FileSystemHandle，Electron 下不可长期复用，清空重建
+            if (event.oldVersion < 3) {
+                if (db.objectStoreNames.contains(STORE_NAME)) db.deleteObjectStore(STORE_NAME);
+                if (db.objectStoreNames.contains(TRACK_STORE_NAME)) db.deleteObjectStore(TRACK_STORE_NAME);
+            }
             if (!db.objectStoreNames.contains(STORE_NAME)) {
                 db.createObjectStore(STORE_NAME, { keyPath: 'id' });
             }
@@ -342,7 +344,6 @@ const createRuntimeTrack = (track) => {
 
     return {
         ...track,
-        handle: toRaw(track.handle),
         filesize: formatFileSize(track.size),
         cover
     };
@@ -372,7 +373,8 @@ const loadMusicCache = async (folderId) => {
         return false;
     }
 
-    applyMusicFiles(await getMusicCacheRecords(folderId));
+    const records = (await getMusicCacheRecords(folderId)).filter(track => track?.filePath);
+    applyMusicFiles(records);
     return true;
 };
 
@@ -384,10 +386,11 @@ const saveMusicCache = async (folderId, tracks) => {
     const trackStore = transaction.objectStore(TRACK_STORE_NAME);
 
     cachedTracks.forEach(track => trackStore.delete(track.cacheKey));
-    tracks.forEach(track => trackStore.put({
-        ...track,
-        handle: toRaw(track.handle)
-    }));
+    tracks.forEach(track => {
+        // 只缓存可持久化字段，运行期的 blob URL（cover）与展示字段（filesize）不落库
+        const { cover, filesize, ...cacheTrack } = track;
+        trackStore.put(cacheTrack);
+    });
     folderStore.put({
         id: `${MUSIC_CACHE_KEY_PREFIX}${folderId}`,
         folderId,
@@ -414,18 +417,15 @@ const deleteMusicCache = async (folderId) => {
 
 const markCoverCacheStale = async (track) => {
     try {
-        const cacheTrack = { ...toRaw(track) };
+        const cacheTrack = { ...track };
         delete cacheTrack.cover;
         delete cacheTrack.file;
         delete cacheTrack.filesize;
+        cacheTrack.coverBlob = null;
+        cacheTrack.coverState = 'stale';
         const db = await initDB();
         const transaction = db.transaction([TRACK_STORE_NAME], 'readwrite');
-        transaction.objectStore(TRACK_STORE_NAME).put({
-            ...cacheTrack,
-            handle: toRaw(track.handle),
-            coverBlob: null,
-            coverState: 'stale'
-        });
+        transaction.objectStore(TRACK_STORE_NAME).put(cacheTrack);
         await waitForTransaction(transaction);
     } catch (error) {
         console.error('更新封面缓存状态失败:', error);
@@ -451,13 +451,26 @@ const handleCoverError = (track, event) => {
     }
 };
 
+// 文件夹路径比较键：Windows 不区分大小写，且忽略末尾分隔符
+const normalizeFolderPathKey = (folderPath) => {
+    const trimmed = String(folderPath || '').replace(/[\\/]+$/, '');
+    const platform = typeof window !== 'undefined' ? window.electron?.platform : '';
+    return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+};
+
+const getFolderDisplayName = (folderPath) => {
+    const trimmed = String(folderPath || '').replace(/[\\/]+$/, '');
+    const index = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+    return (index === -1 ? trimmed : trimmed.slice(index + 1)) || trimmed;
+};
+
 const normalizeFolder = (folder) => {
-    const handle = toRaw(folder?.handle);
-    if (!handle) return null;
+    const folderPath = typeof folder?.path === 'string' ? folder.path : (typeof folder?.id === 'string' ? folder.id : '');
+    if (!folderPath) return null;
     return {
-        id: folder.id,
-        handle,
-        name: folder.name || handle.name,
+        id: folder.id || folderPath,
+        path: folderPath,
+        name: folder.name || getFolderDisplayName(folderPath),
         timestamp: folder.timestamp || Date.now()
     };
 };
@@ -466,58 +479,38 @@ const normalizeFolderHistory = (folders) => {
     return folders.map(normalizeFolder).filter(Boolean);
 };
 
-const findSameFolderIndex = async (folders, handle) => {
-    const rawHandle = toRaw(handle);
-    for (let i = 0; i < folders.length; i++) {
-        const folderHandle = toRaw(folders[i].handle);
-        if (!folderHandle) continue;
-        if (typeof folderHandle.isSameEntry === 'function') {
-            if (await folderHandle.isSameEntry(rawHandle)) return i;
-            continue;
-        }
-        if (folderHandle.name === rawHandle.name) return i;
-    }
-    return -1;
+const findSameFolderIndex = (folders, folderPath) => {
+    const targetKey = normalizeFolderPathKey(folderPath);
+    return folders.findIndex(folder => normalizeFolderPathKey(folder.path) === targetKey);
 };
 
-// 保存文件夹句柄到 IndexedDB
-const saveFolderHandle = async (handle) => {
+// 保存文件夹路径到 IndexedDB（最近使用 + 历史列表）
+const saveFolderRecord = async (folderPath, folderName) => {
     try {
-        const rawHandle = toRaw(handle);
-        const folders = await getFolderHistory();
-        const sameFolderIndex = await findSameFolderIndex(folders, rawHandle);
+        const name = folderName || getFolderDisplayName(folderPath);
+        const folders = normalizeFolderHistory(await getFolderHistory());
+        const sameFolderIndex = findSameFolderIndex(folders, folderPath);
         const now = Date.now();
         const nextFolder = {
-            id: sameFolderIndex > -1 ? folders[sameFolderIndex].id : `${now}-${Math.random().toString(36).slice(2)}`,
-            handle: rawHandle,
-            name: rawHandle.name,
+            id: sameFolderIndex > -1 ? folders[sameFolderIndex].id : folderPath,
+            path: folderPath,
+            name,
             timestamp: now
         };
-        const nextFolders = normalizeFolderHistory([
-            nextFolder,
-            ...folders.filter((_, index) => index !== sameFolderIndex)
-        ]).slice(0, MAX_FOLDER_HISTORY);
+        const nextFolders = [nextFolder, ...folders.filter((_, index) => index !== sameFolderIndex)].slice(0, MAX_FOLDER_HISTORY);
 
         const db = await initDB();
         const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        await store.put({
-            id: LAST_FOLDER_ID,
-            handle: rawHandle,
-            name: rawHandle.name,
-            timestamp: now
-        });
-        await store.put({
-            id: FOLDER_HISTORY_ID,
-            folders: nextFolders,
-            timestamp: now
-        });
+        store.put({ id: LAST_FOLDER_ID, path: folderPath, name, timestamp: now });
+        store.put({ id: FOLDER_HISTORY_ID, folders: nextFolders, timestamp: now });
+        await waitForTransaction(transaction);
         folderHistory.value = nextFolders;
 
-        console.log('文件夹句柄已保存');
+        console.log('文件夹路径已保存:', folderPath);
         return nextFolder;
     } catch (error) {
-        console.error('保存文件夹句柄失败:', error);
+        console.error('保存文件夹路径失败:', error);
         return null;
     }
 };
@@ -532,7 +525,7 @@ const getFolderHistory = async () => {
 
 const loadFolderHistory = async () => {
     try {
-        folderHistory.value = await getFolderHistory();
+        folderHistory.value = normalizeFolderHistory(await getFolderHistory());
     } catch (error) {
         console.error('读取文件夹历史失败:', error);
         folderHistory.value = [];
@@ -545,87 +538,57 @@ const saveFolderHistory = async (folders) => {
         const db = await initDB();
         const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        await store.put({
-            id: FOLDER_HISTORY_ID,
-            folders: nextFolders,
-            timestamp: Date.now()
-        });
+        store.put({ id: FOLDER_HISTORY_ID, folders: nextFolders, timestamp: Date.now() });
+        await waitForTransaction(transaction);
         folderHistory.value = nextFolders;
     } catch (error) {
         console.error('保存文件夹历史失败:', error);
     }
 };
 
-const saveLastFolderHandle = async (handle) => {
+const saveLastFolderPath = async (folderPath) => {
     try {
-        const rawHandle = toRaw(handle);
         const db = await initDB();
         const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        if (rawHandle) {
-            await store.put({
-                id: LAST_FOLDER_ID,
-                handle: rawHandle,
-                name: rawHandle.name,
-                timestamp: Date.now()
-            });
+        if (folderPath) {
+            store.put({ id: LAST_FOLDER_ID, path: folderPath, name: getFolderDisplayName(folderPath), timestamp: Date.now() });
         } else {
-            await store.delete(LAST_FOLDER_ID);
+            store.delete(LAST_FOLDER_ID);
         }
+        await waitForTransaction(transaction);
     } catch (error) {
         console.error('保存最近文件夹失败:', error);
     }
 };
 
-// 从 IndexedDB 读取文件夹句柄
-const loadFolderHandle = async () => {
+// 从 IndexedDB 读取最近使用的文件夹路径
+const loadLastFolderPath = async () => {
     try {
         const db = await initDB();
         const transaction = db.transaction([STORE_NAME], 'readonly');
         const store = transaction.objectStore(STORE_NAME);
-
-        return new Promise((resolve, reject) => {
-            const request = store.get(LAST_FOLDER_ID);
-            request.onsuccess = () => {
-                const result = request.result;
-                if (result && result.handle) {
-                    resolve(result.handle);
-                } else {
-                    resolve(null);
-                }
-            };
-            request.onerror = () => reject(request.error);
-        });
+        const result = await getStoreItem(store, LAST_FOLDER_ID);
+        return typeof result?.path === 'string' && result.path ? result.path : null;
     } catch (error) {
-        console.error('读取文件夹句柄失败:', error);
+        console.error('读取文件夹路径失败:', error);
         return null;
     }
 };
 
-// 检查是否支持 File System Access API
-const checkFileSystemSupport = () => {
-    if (!('showDirectoryPicker' in window)) {
-        window.$modal.alert('您的浏览器不支持 File System Access API，请使用 Chrome 86+ 或 Edge 86+');
-        return false;
-    }
-    return true;
-};
-
-// 加载上次选择的文件夹
+// 加载上次选择的文件夹（只读本地缓存，不需要任何授权；真正的文件访问由主进程完成）
 const loadLastFolder = async () => {
-    if (!checkFileSystemSupport()) return;
-
     try {
         loading.value = true;
         await loadFolderHistory();
-        const savedHandle = await loadFolderHandle();
-        if (savedHandle) {
-            currentFolder.value = savedHandle;
-            const folderIndex = await findSameFolderIndex(folderHistory.value, savedHandle);
-            const folder = folderHistory.value[folderIndex] || await saveFolderHandle(savedHandle);
-            currentFolderId.value = folder?.id || '';
+        const savedPath = await loadLastFolderPath();
+        if (savedPath) {
+            currentFolder.value = { id: savedPath, path: savedPath, name: getFolderDisplayName(savedPath) };
+            const savedIndex = findSameFolderIndex(folderHistory.value, savedPath);
+            const folder = folderHistory.value[savedIndex] || await saveFolderRecord(savedPath);
+            currentFolderId.value = folder?.id || savedPath;
             await loadMusicCache(currentFolderId.value);
-            console.log('已加载上次选择的文件夹缓存:', savedHandle.name);
+            console.log('已加载上次选择的文件夹缓存:', savedPath);
         }
     } catch (error) {
         console.error('自动加载文件夹失败:', error);
@@ -638,17 +601,16 @@ const toggleFolderHistory = () => {
 };
 
 const switchFolder = async (folder) => {
-    if (!folder?.handle || !checkFileSystemSupport()) return;
+    if (!folder?.path) return;
 
     try {
-        const handle = toRaw(folder.handle);
         loading.value = true;
         isFolderHistoryVisible.value = false;
-        currentFolder.value = handle;
-        const savedFolder = await saveFolderHandle(handle);
-        currentFolderId.value = savedFolder?.id || folder.id;
+        currentFolder.value = { id: folder.id || folder.path, path: folder.path, name: folder.name || getFolderDisplayName(folder.path) };
+        const savedFolder = await saveFolderRecord(folder.path, currentFolder.value.name);
+        currentFolderId.value = savedFolder?.id || folder.id || folder.path;
         await loadMusicCache(currentFolderId.value);
-        console.log('已切换文件夹:', folder.name);
+        console.log('已切换文件夹:', folder.path);
     } catch (error) {
         console.error('切换文件夹失败:', error);
     } finally {
@@ -659,228 +621,186 @@ const switchFolder = async (folder) => {
 const removeFolderHistory = async (folderId) => {
     const folders = normalizeFolderHistory(folderHistory.value.filter(folder => folder.id !== folderId));
     await saveFolderHistory(folders);
-    await saveLastFolderHandle(folders[0]?.handle || null);
+    await saveLastFolderPath(folders[0]?.path || null);
     await deleteMusicCache(folderId);
+    try {
+        await getLocalMusicApi()?.forgetFolder(folderId);
+    } catch (error) {
+        console.warn('撤销文件夹授权失败:', error);
+    }
+    if (currentFolder.value && normalizeFolderPathKey(currentFolder.value.path) === normalizeFolderPathKey(folderId)) {
+        currentFolder.value = folders[0] ? { ...folders[0] } : null;
+        currentFolderId.value = folders[0]?.id || '';
+        if (folders[0]) {
+            await loadMusicCache(currentFolderId.value);
+        } else {
+            hasMusicCache.value = false;
+            applyMusicFiles([]);
+        }
+    }
     if (folders.length === 0) {
         isFolderHistoryVisible.value = false;
     }
 };
 
-// 选择文件夹
+// 选择文件夹（主进程弹出原生目录选择框；路径记入主进程授权列表）
 const selectFolder = async () => {
-    if (!checkFileSystemSupport()) return;
+    const api = getLocalMusicApi();
+    if (!api) {
+        window.$modal?.alert('本地音乐功能需要在 MoeKoe Music 桌面客户端中使用');
+        return;
+    }
 
     try {
         loading.value = true;
-        const dirHandle = await window.showDirectoryPicker();
-        currentFolder.value = dirHandle;
+        const result = await api.selectFolder();
+        if (!result || result.canceled || !result.path) return;
 
-        // 保存句柄到 IndexedDB
-        const folder = await saveFolderHandle(dirHandle);
-        currentFolderId.value = folder?.id || '';
+        const folder = { id: result.path, path: result.path, name: result.name || getFolderDisplayName(result.path), timestamp: Date.now() };
+        currentFolder.value = folder;
+        const savedFolder = await saveFolderRecord(folder.path, folder.name);
+        currentFolderId.value = savedFolder?.id || folder.path;
 
         const cacheLoaded = await loadMusicCache(currentFolderId.value);
         if (!cacheLoaded) {
-            await scanMusicFiles(dirHandle, currentFolderId.value);
+            await scanMusicFiles(folder.path, currentFolderId.value);
         }
 
-        console.log(`已选择文件夹: ${dirHandle.name}`);
+        console.log(`已选择文件夹: ${folder.path}`);
     } catch (error) {
-        if (error.name !== 'AbortError') {
+        if (error?.name !== 'AbortError') {
             console.error('选择文件夹失败:', error);
+            window.$modal?.alert('读取本地音乐文件夹失败：' + (error?.message || error));
         }
     } finally {
         loading.value = false;
     }
 };
 
-// 刷新文件夹
+// 刷新文件夹（重新扫描；文件访问由主进程直接完成，无需再次授权）
 const refreshFolder = async () => {
-    if (!currentFolder.value) return;
+    if (!currentFolder.value?.path) return;
 
     try {
         refreshing.value = true;
-        const handle = toRaw(currentFolder.value);
-        const permission = await handle.queryPermission({ mode: 'read' });
-        const nextPermission = permission === 'granted'
-            ? permission
-            : await handle.requestPermission({ mode: 'read' });
-        if (nextPermission !== 'granted') {
-            window.$modal?.alert('没有该文件夹的读取权限，请重新授权');
-            return;
-        }
-
+        const folderPath = currentFolder.value.path;
         if (!currentFolderId.value) {
-            const folder = await saveFolderHandle(handle);
-            currentFolderId.value = folder?.id || '';
+            const folder = await saveFolderRecord(folderPath, currentFolder.value.name);
+            currentFolderId.value = folder?.id || folderPath;
         }
-        await scanMusicFiles(handle, currentFolderId.value);
+        await scanMusicFiles(folderPath, currentFolderId.value);
         console.log('刷新完成');
     } catch (error) {
         console.error('刷新失败:', error);
+        window.$modal?.alert('读取本地音乐文件夹失败：' + (error?.message || error));
     } finally {
         refreshing.value = false;
     }
 };
 
-
-// 读取音频元数据
-const readAudioMetadata = async (file) => {
+// 读取音频元数据（主进程用 music-metadata 解析，返回元数据与封面字节）
+const readAudioMetadata = async (fileName, filePath) => {
     try {
-        const metadata = await parseBlob(file);
+        const api = requireLocalMusicApi();
+        const metadata = await api.readMetadata(filePath);
+        if (!metadata) return null;
 
         let coverBlob = null;
-
-        // 提取封面图片
-        if (metadata.common.picture && metadata.common.picture.length > 0) {
-            const picture = metadata.common.picture[0];
-            coverBlob = new Blob([picture.data], { type: picture.format });
+        if (metadata.cover?.data) {
+            coverBlob = new Blob([metadata.cover.data], { type: metadata.cover.format || 'image/jpeg' });
         }
 
         return {
-            title: file.name || '未知',
-            artist: metadata.common.artist || '未知',
-            album: metadata.common.album || '本地音乐',
-            year: metadata.common.year || null,
-            genre: metadata.common.genre ? metadata.common.genre.join(', ') : null,
-            track: metadata.common.track ? metadata.common.track.no : null,
-            duration: metadata.format.duration || 0,
-            bitrate: metadata.format.bitrate || null,
-            sampleRate: metadata.format.sampleRate || null,
+            title: fileName || '未知',
+            artist: metadata.artist || '未知',
+            album: metadata.album || '本地音乐',
+            year: metadata.year ?? null,
+            genre: metadata.genre ?? null,
+            track: metadata.track ?? null,
+            duration: metadata.duration || 0,
+            bitrate: metadata.bitrate ?? null,
+            sampleRate: metadata.sampleRate ?? null,
             coverBlob,
             coverState: coverBlob ? 'ready' : 'none'
         };
     } catch (error) {
-        console.warn('parseBlob读取失败，跳过该歌曲:', error);
+        console.warn('读取音频元数据失败，跳过该歌曲:', fileName, error);
         return null;
     }
 };
 
-// 歌词文件扩展名（同名歌词中 krc 优先于 lrc）
-const LYRIC_FILE_FORMATS = ['.krc', '.lrc'];
-
-// 获取不含扩展名的文件名（小写）
-const getFileStem = (filename) => filename.replace(/\.[^.]+$/, '').toLowerCase();
-
-// 收集目录中的同名歌词文件（krc 优先）
-const collectLyricHandles = (entries) => {
-    const lyricHandles = new Map();
-    entries.forEach((entry) => {
-        if (entry.kind !== 'file') return;
-        const extension = '.' + getFileExtension(entry.name).toLowerCase();
-        if (!LYRIC_FILE_FORMATS.includes(extension)) return;
-        const stem = getFileStem(entry.name);
-        if (!stem) return;
-        const format = extension === '.krc' ? 'KRC' : 'LRC';
-        const existing = lyricHandles.get(stem);
-        // krc 优先：已有 lrc 时用 krc 覆盖，已有 krc 时保留
-        if (!existing || format === 'KRC') {
-            lyricHandles.set(stem, { format, handle: entry });
-        }
-    });
-    return lyricHandles;
-};
-
-// 递归扫描目录
-const scanDirectory = async (dirHandle, folderId, cachedTracks, files = [], parentPath = '') => {
+// 扫描音乐文件（主进程递归遍历目录并配对同名歌词，渲染层负责复用缓存与补齐元数据）
+const scanMusicFiles = async (folderPath, folderId) => {
     try {
-        const entries = [];
-        for await (const entry of dirHandle.values()) {
-            entries.push(entry);
+        if (!folderId) throw new Error('无法确定本地音乐文件夹标识');
+        const api = requireLocalMusicApi();
+        const cachedTracks = await getMusicCacheRecords(folderId);
+        const cachedTrackMap = new Map(
+            cachedTracks.filter(track => track?.filePath).map(track => [track.cacheKey, track])
+        );
+
+        const scanResult = await api.scanFolder(folderPath);
+        if (!scanResult?.ok) {
+            throw new Error(scanResult?.error || '扫描文件夹失败');
         }
 
-        const lyricHandles = collectLyricHandles(entries);
-
-        for (const entry of entries) {
-            if (entry.kind === 'directory') {
-                // 递归扫描子文件夹
-                const relativePath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
-                await scanDirectory(entry, folderId, cachedTracks, files, relativePath);
-                continue;
-            }
-            if (entry.kind !== 'file') continue;
-
-            const extension = '.' + getFileExtension(entry.name).toLowerCase();
-            if (!supportedFormats.includes(extension)) continue;
-
-            const file = await entry.getFile();
-            const relativePath = parentPath ? `${parentPath}/${file.name}` : file.name;
+        const files = [];
+        for (const entry of scanResult.entries || []) {
+            const relativePath = entry.relativePath;
             const cacheKey = `${folderId}:${relativePath}`;
-            const cachedTrack = cachedTracks.get(cacheKey);
-            const lyric = lyricHandles.get(getFileStem(file.name)) || null;
-            const lyricHandle = lyric?.handle || null;
-            const lyricFormat = lyric?.format || null;
+            const cachedTrack = cachedTrackMap.get(cacheKey);
+            const lyricPath = entry.lyricPath || null;
+            const lyricFormat = entry.lyricFormat || null;
             const canReuseCache = cachedTrack
-                && cachedTrack.size === file.size
-                && cachedTrack.lastModified === file.lastModified
-                && cachedTrack.coverState !== 'stale';
+                && cachedTrack.filePath === entry.filePath
+                && cachedTrack.size === entry.size
+                && cachedTrack.lastModified === entry.lastModified
+                && cachedTrack.coverState !== 'stale'
+                && (cachedTrack.lyricPath || null) === lyricPath;
 
             if (canReuseCache) {
                 files.push({
                     ...cachedTrack,
-                    handle: entry,
-                    type: file.type || cachedTrack.type,
-                    lyricHandle,
+                    lyricPath,
                     lyricFormat
                 });
                 continue;
             }
 
-            // 读取音频元数据
-            const metadata = await readAudioMetadata(file);
-
+            const metadata = await readAudioMetadata(entry.name, entry.filePath);
             if (metadata === null) {
-                console.log(`跳过无法解析的歌曲: ${file.name}`);
+                console.log(`跳过无法解析的歌曲: ${entry.name}`);
                 continue;
             }
 
+            const extension = '.' + getFileExtension(entry.name).toLowerCase();
             files.push({
                 cacheKey,
                 folderId,
                 relativePath,
                 hash: cachedTrack?.hash || `local_${cacheKey}`,
-                name: file.name,
+                name: entry.name,
                 displayName: metadata.title,
                 author: metadata.artist,
                 album: metadata.album,
                 year: metadata.year,
                 genre: metadata.genre,
                 track: metadata.track,
-                size: file.size,
-                lastModified: file.lastModified,
-                type: file.type,
-                handle: entry,
+                size: entry.size,
+                lastModified: entry.lastModified,
+                type: entry.type,
+                filePath: entry.filePath,
                 duration: metadata.duration,
                 timelen: metadata.duration * 1000, // 转换为毫秒
                 bitrate: metadata.bitrate,
                 sampleRate: metadata.sampleRate,
                 coverBlob: metadata.coverBlob,
                 coverState: metadata.coverState,
-                lyricHandle,
+                lyricPath,
                 lyricFormat,
                 qualityInfo: getQualityInfo(extension, metadata.bitrate, metadata.sampleRate)
             });
         }
-    } catch (error) {
-        console.error('扫描目录失败:', error);
-        throw error;
-    }
-
-    return files;
-};
-
-// 扫描音乐文件
-const scanMusicFiles = async (dirHandle, folderId) => {
-    try {
-        if (!folderId) throw new Error('无法确定本地音乐文件夹标识');
-        const cachedTracks = await getMusicCacheRecords(folderId);
-
-        // 递归扫描所有子文件夹
-        const files = await scanDirectory(
-            dirHandle,
-            folderId,
-            new Map(cachedTracks.map(track => [track.cacheKey, track]))
-        );
 
         await saveMusicCache(folderId, files);
         applyMusicFiles(files);
