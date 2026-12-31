@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MoeKoe 控制器</title>
+<style>
+    :root {
+        --bg: #1b1b1f;
+        --fg: #f2f2f4;
+        --sub: #9a9aa2;
+        --accent: #4c9aff;
+    }
+
+    * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+        -webkit-user-select: none;
+        user-select: none;
+    }
+
+    html, body {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+
+    .card {
+        position: absolute;
+        inset: 0;
+        padding: 10px 12px 9px;
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        border-radius: 14px;
+        color: var(--fg);
+        -webkit-app-region: drag;
+        overflow: hidden;
+    }
+
+    .top {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+
+    .cover {
+        flex: none;
+        width: 46px;
+        height: 46px;
+        border-radius: 9px;
+        object-fit: cover;
+        background: #2c2c33;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+
+    .meta {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+    }
+
+    .title {
+        font-size: 13px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .artist {
+        font-size: 11px;
+        color: var(--sub);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .transport {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        -webkit-app-region: no-drag;
+    }
+
+    button {
+        -webkit-app-region: no-drag;
+        -webkit-appearance: none;
+        appearance: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--fg);
+        cursor: pointer;
+        font: inherit;
+    }
+
+    button:hover {
+        background: rgba(255, 255, 255, 0.1);
+    }
+
+    button:active {
+        transform: scale(0.93);
+    }
+
+    #play {
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        background: var(--accent);
+        color: #fff;
+    }
+
+    #play:hover {
+        background: #5ea6ff;
+    }
+
+    svg {
+        width: 14px;
+        height: 14px;
+        fill: currentColor;
+        pointer-events: none;
+    }
+
+    #play svg {
+        width: 13px;
+        height: 13px;
+    }
+
+    .bottom {
+        margin-top: 7px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        -webkit-app-region: no-drag;
+    }
+
+    .bar {
+        position: relative;
+        flex: 1;
+        height: 3px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.15);
+        overflow: hidden;
+    }
+
+    .fill {
+        position: absolute;
+        left: 0;
+        top: 0;
+        height: 100%;
+        width: 0;
+        border-radius: 2px;
+        background: var(--accent);
+        transition: width 0.2s linear;
+    }
+
+    .time {
+        flex: none;
+        font-size: 10px;
+        color: var(--sub);
+        font-variant-numeric: tabular-nums;
+    }
+
+    .volume {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 1px;
+        -webkit-app-region: no-drag;
+    }
+
+    .volume button {
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+    }
+
+    .volume svg {
+        width: 12px;
+        height: 12px;
+    }
+
+    #close {
+        position: absolute;
+        top: 4px;
+        right: 5px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.12);
+        color: var(--sub);
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 0.15s;
+    }
+
+    .card:hover #close {
+        opacity: 1;
+    }
+
+    #close:hover {
+        background: rgba(255, 70, 70, 0.85);
+        color: #fff;
+    }
+
+    #close svg {
+        width: 9px;
+        height: 9px;
+    }
+
+    /* 无歌曲时的空态 */
+    .empty .cover {
+        visibility: hidden;
+    }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+
+
+    <div class="top">
+        <img class="cover" id="cover" alt="">
+        <div class="meta">
+            <div class="title" id="title">未在播放</div>
+            <div class="artist" id="artist">在客户端里播放一首歌</div>
+        </div>
+        <div class="transport">
+            <button id="prev" title="上一首">
+                <svg viewBox="0 0 24 24"><path d="M7 5h2v14H7zm3.5 7 9 6.5V5.5z"/></svg>
+            </button>
+            <button id="play" title="播放 / 暂停">
+                <svg id="playIcon" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+            </button>
+            <button id="next" title="下一首">
+                <svg viewBox="0 0 24 24"><path d="M15 5h2v14h-2zM4.5 18.5 13.5 12l-9-6.5z"/></svg>
+            </button>
+        </div>
+    </div>
+
+    <div class="bottom">
+        <div class="bar"><div class="fill" id="fill"></div></div>
+        <span class="time" id="time">0:00</span>
+        <div class="volume">
+            <button id="volumeDown" title="音量 -">
+                <svg viewBox="0 0 24 24"><path d="M4 9h3l4-3.5v13L7 15H4zm10.5 0h5v2h-5z"/></svg>
+            </button>
+            <button id="mute" title="静音">
+                <svg viewBox="0 0 24 24"><path d="M4 9h3l4-3.5v13L7 15H4zm10.6 0L16.5 10.9 18.4 9l1.4 1.4L17.9 12.3l1.9 1.9-1.4 1.4-1.9-1.9-1.9 1.9-1.4-1.4 1.9-1.9-1.9-1.9z"/></svg>
+            </button>
+            <button id="volumeUp" title="音量 +">
+                <svg viewBox="0 0 24 24"><path d="M4 9h3l4-3.5v13L7 15H4zm11 0h2v2.5h2.5v2H17V16h-2v-2.5h-2.5v-2H15z"/></svg>
+            </button>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    'use strict';
+
+    var SONG_KEY = 'current_song';
+    var PROGRESS_KEY = 'player_progress';
+
+    var ipcRenderer = window.electron && window.electron.ipcRenderer;
+    var el = {
+        card: document.getElementById('card'),
+        cover: document.getElementById('cover'),
+        title: document.getElementById('title'),
+        artist: document.getElementById('artist'),
+        play: document.getElementById('play'),
+        playIcon: document.getElementById('playIcon'),
+        fill: document.getElementById('fill'),
+        time: document.getElementById('time')
+    };
+
+    var PLAY_ICON = 'M8 5.5v13l10.5-6.5z';
+    var PAUSE_ICON = 'M7 5.5h3.5v13H7zm6.5 0H17v13h-3.5z';
+
+    var state = {
+        song: null,
+        duration: 0,
+        position: 0,
+        playing: false,
+        updatedAt: 0
+    };
+    var failedCover = '';
+
+    function formatTime(seconds) {
+        var total = Math.max(0, Math.round(Number(seconds) || 0));
+        var m = Math.floor(total / 60);
+        var s = total % 60;
+        return m + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    function readSong() {
+        var raw = null;
+        try {
+            raw = JSON.parse(localStorage.getItem(SONG_KEY) || 'null');
+        } catch (error) {
+            raw = null;
+        }
+        state.song = raw && (raw.name || raw.title) ? raw : null;
+        state.duration = state.song ? Number(state.song.timeLength) || 0 : 0;
+    }
+
+    function readProgress() {
+        var value = Number(localStorage.getItem(PROGRESS_KEY));
+        if (isFinite(value) && value >= 0) {
+            state.position = value;
+            state.updatedAt = Date.now();
+        }
+    }
+
+    // 播放中的本地平滑推进，避免两次状态推送之间进度条冻住
+    function currentPosition() {
+        if (!state.playing) return state.position;
+        return state.position + (Date.now() - state.updatedAt) / 1000;
+    }
+
+    function render() {
+        var song = state.song;
+
+        if (song) {
+            el.card.classList.remove('empty');
+            var title = song.name || song.title || '';
+            el.title.textContent = title || '未知歌曲';
+            el.artist.textContent = song.author || song.artist || '';
+            el.title.title = title;
+            var cover = song.img || song.cover || '';
+            // 记住加载失败的封面地址，避免每秒重绘时又把破图显示出来
+            if (cover && cover !== failedCover) {
+                if (el.cover.getAttribute('src') !== cover) el.cover.src = cover;
+                el.cover.style.visibility = 'visible';
+            } else {
+                el.cover.removeAttribute('src');
+                el.cover.style.visibility = 'hidden';
+            }
+        } else {
+            el.card.classList.add('empty');
+            el.title.textContent = '未在播放';
+            el.title.title = '';
+            el.artist.textContent = '在客户端里播放一首歌';
+            el.cover.removeAttribute('src');
+        }
+
+        el.playIcon.firstElementChild.setAttribute('d', state.playing ? PAUSE_ICON : PLAY_ICON);
+        el.play.title = state.playing ? '暂停' : '播放';
+        el.play.setAttribute('aria-label', el.play.title);
+
+        var duration = state.duration;
+        var position = currentPosition();
+        if (duration > 0) {
+            position = Math.min(position, duration);
+        }
+        var percent = duration > 0 ? (position / duration) * 100 : 0;
+        el.fill.style.width = Math.max(0, Math.min(100, percent)) + '%';
+        // 有时长显示「当前 / 总长」，本地文件解析不出时长时只显示已播放时间
+        el.time.textContent = duration > 0
+            ? formatTime(position) + ' / ' + formatTime(duration)
+            : formatTime(position);
+        el.time.title = duration > 0 ? '已播放 ' + formatTime(position) + '，总时长 ' + formatTime(duration) : '总时长未知';
+    }
+
+    function send(command) {
+        if (ipcRenderer) ipcRenderer.send('remote-control', command);
+    }
+
+    document.getElementById('prev').addEventListener('click', function () {
+        send('prev');
+    });
+    // 封面加载失败（本地文件/防盗链）时隐藏，并记住失败地址，避免重绘时复活
+    el.cover.addEventListener('error', function () {
+        failedCover = el.cover.getAttribute('src') || '';
+        el.cover.style.visibility = 'hidden';
+    });
+    el.play.addEventListener('click', function () {
+        send('toggle');
+    });
+    document.getElementById('next').addEventListener('click', function () {
+        send('next');
+    });
+    document.getElementById('volumeDown').addEventListener('click', function () {
+        send('volume-down');
+    });
+    document.getElementById('volumeUp').addEventListener('click', function () {
+        send('volume-up');
+    });
+    document.getElementById('mute').addEventListener('click', function () {
+        send('mute');
+    });
+    document.getElementById('close').addEventListener('click', function () {
+        if (ipcRenderer) ipcRenderer.send('remote-close');
+    });
+
+    if (ipcRenderer) {
+        ipcRenderer.on('remote-state', function (_event, data) {
+            if (!data || typeof data !== 'object') return;
+            if (typeof data.currentTime === 'number' && isFinite(data.currentTime)) {
+                state.position = data.currentTime;
+                state.updatedAt = Date.now();
+            }
+            if (typeof data.playing === 'boolean') {
+                state.playing = data.playing;
+            }
+            if (typeof data.duration === 'number' && data.duration > 0) {
+                state.duration = data.duration;
+            }
+            render();
+        });
+    }
+
+    window.addEventListener('storage', function (event) {
+        if (event.key === SONG_KEY) {
+            readSong();
+            readProgress();
+            render();
+        } else if (event.key === PROGRESS_KEY) {
+            readProgress();
+            render();
+        }
+    });
+
+    // 每秒重绘一次，保证进度条与时间跟随播放推进
+    setInterval(render, 1000);
+
+    readSong();
+    readProgress();
+    render();
+
+    if (ipcRenderer) ipcRenderer.send('remote-ready');
+})();
+</script>
+</body>
+</html>

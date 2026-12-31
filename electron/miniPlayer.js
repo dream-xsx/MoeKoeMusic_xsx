@@ -405,7 +405,7 @@ export const createMiniPlayerWindow = () => {
     const settings = getSettings();
     const search = `?theme=${settings.theme}&theme-color=${settings.themeColor}`;
     miniPlayerWindow = new BrowserWindow({
-        width: 330,
+        width: 380,
         height: 80,
         alwaysOnTop: true,
         frame: false,

@@ -20,6 +20,10 @@ import { t } from './language/i18n.js';
 import { getExtensionsFromPermissions } from './extensions/utils.js';
 import { useStore, getSettings } from './util/store.js';
 import { closeMiniPlayerWindow, createMiniPlayerWindow, getMiniPlayerWindow } from './miniPlayer.js';
+import {
+    initRemoteController, registerRemoteShortcut, forwardStateToRemote,
+    forwardPlayingToRemote
+} from './desktopRemote.js';
 
 /** @type {BrowserWindow | null} */
 let mainWindow = null;
@@ -67,6 +71,11 @@ app.on('ready', async () => {
         if (process.platform === "darwin" && settings.touchBar == 'on') createTouchBar(mainWindow);
         playStartupSound();
         registerShortcut();
+        registerMiniPlayerShortcut();
+        // 桌面控制器：IPC 与快捷键注册必须放在 registerShortcut() 之后，
+        // 因为 registerShortcut 内部会 unregisterAll，先注册的会被一起清掉
+        initRemoteController({ getMain: () => mainWindow });
+        registerRemoteShortcut();
         setupAutoUpdater(mainWindow);
         apiService.init(mainWindow);
         registerProtocolHandler(mainWindow);
@@ -214,6 +223,9 @@ ipcMain.on('clear-settings', (event) => {
 });
 ipcMain.on('custom-shortcut', (event) => {
     registerShortcut();
+    registerMiniPlayerShortcut();
+    // registerShortcut 内部 unregisterAll，控制器快捷键需重新注册
+    registerRemoteShortcut();
 });
 
 ipcMain.handle('request-microphone-access', async () => {
@@ -254,6 +266,9 @@ ipcMain.on('lyrics-data', (event, lyricsData) => {
     if (process.platform === 'darwin') {
         statusBarLyricsService.handleLyricsData(lyricsData);
     }
+
+    // 桌面控制器同步进度与播放状态
+    forwardStateToRemote(lyricsData);
 });
 
 ipcMain.on('server-lyrics', (event, lyricsData) => {
@@ -356,6 +371,8 @@ ipcMain.on('play-pause-action', (event, playing, currentTime) => {
     /** @type {(BrowserWindow | null)[]} */
     const wins = [mainWindow.lyricsWindow, getMiniPlayerWindow()];
     wins.forEach(win => win?.webContents.send('playing-status', playing));
+    // 桌面控制器立即刷新播放/暂停图标
+    forwardPlayingToRemote(playing, currentTime);
     apiService.updatePlayerState({ isPlaying: playing, currentTime });
     setThumbarButtons(mainWindow, playing);
     customTrayMenuService.updatePlaybackState(playing, currentTime);
@@ -431,9 +448,30 @@ const closeMiniPlayer = () => {
 
 ipcMain.on('open-mini-player', openMiniPlayer);
 ipcMain.on('close-mini-player', closeMiniPlayer);
-ipcMain.on('toggle-mini-player', () => {
+const toggleMiniPlayer = () => {
     if(getMiniPlayerWindow()) closeMiniPlayer();
     else openMiniPlayer();
-});
+};
+ipcMain.on('toggle-mini-player', toggleMiniPlayer);
+// 托盘菜单里的「迷你播放器」：主界面隐藏时也能开关控制器
+customTrayMenuService.setMiniPlayerToggle(toggleMiniPlayer);
+
+/** 迷你播放器全局快捷键（registerShortcut 会 unregisterAll，所以每次都要补注册） */
+const registerMiniPlayerShortcut = () => {
+    const accelerator = process.platform === 'darwin' ? 'Alt+Command+M' : 'Alt+Control+M';
+    try {
+        if(!globalShortcut.isRegistered(accelerator))
+            globalShortcut.register(accelerator, toggleMiniPlayer);
+    } catch (error) {
+        console.log('注册迷你播放器快捷键失败:', error);
+    }
+};
 
 ipcMain.on('sync-playing-state', () => mainWindow?.webContents.send('sync-playing-state'));
+
+// 迷你播放器拖动进度条：转发给渲染进程执行跳转
+ipcMain.on('mini-player-seek', (event, seconds) => {
+    const target = Number(seconds);
+    if(!Number.isFinite(target) || target < 0) return;
+    mainWindow?.webContents.send('seek-to', target);
+});

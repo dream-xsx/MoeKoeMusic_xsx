@@ -1658,6 +1658,14 @@ const setupMediaShortcuts = () => {
     window.electron.ipcRenderer.on('toggle-mute', toggleMute);
     window.electron.ipcRenderer.on('toggle-like', () => playlistSelect.value.toLike());
     window.electron.ipcRenderer.on('toggle-mode', togglePlaybackMode);
+    // 迷你播放器拖动进度条后的跳转
+    window.electron.ipcRenderer.on('seek-to', (_event, seconds) => {
+        const target = Number(seconds);
+        if (!Number.isFinite(target) || target < 0) return;
+        const duration = Number(audio.duration) || 0;
+        audio.currentTime = duration ? Math.min(target, duration) : target;
+        localStorage.setItem('player_progress', audio.currentTime);
+    });
     window.electron.ipcRenderer.on('url-params', async (_event, data) => {
         console.log('[PlayerControl] 接收到URL参数:', data);
 
@@ -2127,6 +2135,7 @@ onUnmounted(() => {
         window.electron.ipcRenderer.removeAllListeners('toggle-mute');
         window.electron.ipcRenderer.removeAllListeners('toggle-like');
         window.electron.ipcRenderer.removeAllListeners('toggle-mode');
+        window.electron.ipcRenderer.removeAllListeners('seek-to');
     }
 
     // 清理键盘事件

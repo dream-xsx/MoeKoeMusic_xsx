@@ -194,6 +194,27 @@
             border-radius: 8px;
             background-color: var(--primary-color);
         }
+        /* 进度条可拖动：脱离窗口拖拽区域并接管指针事件 */
+        .progress-bar,
+        .progress-bar>.progress-track {
+            -webkit-app-region: no-drag;
+        }
+        .progress-bar {
+            cursor: pointer;
+        }
+        .progress-bar>.progress-track {
+            position: relative;
+        }
+        /* 扩大命中区域，8px 高的条太细不好点 */
+        .progress-bar>.progress-track::after {
+            content: '';
+            position: absolute;
+            inset: -7px 0;
+        }
+        .progress-bar.dragging #progress {
+            background-color: var(--primary-color);
+            filter: brightness(1.15);
+        }
     </style>
 </head>
 
@@ -216,6 +237,16 @@
                 </button>
                 <button title="下一首" id="next-track">
                     <i class="fas fa-step-forward"></i>
+                </button>
+                <i class="separator"></i>
+                <button title="静音/取消静音" id="toggle-mute">
+                    <i class="fas fa-volume-off"></i>
+                </button>
+                <button title="音量 -10" id="volume-down">
+                    <i class="fas fa-volume-down"></i>
+                </button>
+                <button title="音量 +10" id="volume-up">
+                    <i class="fas fa-volume-up"></i>
                 </button>
                 <i class="separator"></i>
                 <button title="切换主窗口" id="toggle-mini-player">
@@ -244,6 +275,11 @@
         const authorEl = document.getElementById('author');
         const progressEl = document.getElementById('progress');
         const progressTimeEl = document.getElementById('progress-time');
+        const progressBarEl = document.querySelector('.progress-bar');
+        const progressTrackEl = document.querySelector('.progress-bar>.progress-track');
+        const muteBtn = document.getElementById('toggle-mute');
+        const volumeDownBtn = document.getElementById('volume-down');
+        const volumeUpBtn = document.getElementById('volume-up');
 
         const songTime = { value: 0 };
 
@@ -262,6 +298,9 @@
         playBtn?.addEventListener('click', () => sendAction('toggle-play'));
         prevBtn?.addEventListener('click', () => sendAction('previous-song'));
         nextBtn?.addEventListener('click', () => sendAction('next-song'));
+        muteBtn?.addEventListener('click', () => sendAction('toggle-mute'));
+        volumeDownBtn?.addEventListener('click', () => sendAction('volume-down'));
+        volumeUpBtn?.addEventListener('click', () => sendAction('volume-up'));
         toggleBtn?.addEventListener('click', () => window.electronAPI?.toggleMiniPlayer());
         desktopLyricsBtn?.addEventListener('click', toggleDesktopLyrics);
 
@@ -296,7 +335,79 @@
         }
         onCurrentSongChange(localStorage.getItem('current_song'));
 
+        // —— 进度拖动：点击/拖动进度条跳转 ——
+        const SEEK_THROTTLE = 80;
+        const seekState = { dragging: false, lastSentAt: 0, pending: null };
+
+        const paintProgress = (seconds) => {
+            const total = Number(songTime.value) || 0;
+            if(!total) return;
+            const ratio = Math.min(1, Math.max(0, Number(seconds) / total));
+            progressEl.style.width = `${ratio * 100}%`;
+            progressTimeEl.textContent = formatTime(total - ratio * total);
+        };
+
+        const secondsFromClientX = (clientX) => {
+            const rect = progressTrackEl?.getBoundingClientRect();
+            const total = Number(songTime.value) || 0;
+            if(!rect || !rect.width || !total) return null;
+            const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+            return ratio * total;
+        };
+
+        const sendSeek = (seconds) => {
+            seekState.pending = seconds;
+            const now = Date.now();
+            if(now - seekState.lastSentAt < SEEK_THROTTLE) return;
+            seekState.lastSentAt = now;
+            const pending = seekState.pending;
+            seekState.pending = null;
+            window.electron?.ipcRenderer.send('mini-player-seek', Math.round(pending));
+        };
+
+        const startSeek = (ev) => {
+            if(!Number(songTime.value)) return;
+            const seconds = secondsFromClientX(ev.clientX);
+            if(seconds === null) return;
+            seekState.dragging = true;
+            progressBarEl?.classList.add('dragging');
+            paintProgress(seconds);
+            sendSeek(seconds);
+            try {
+                progressBarEl?.setPointerCapture(ev.pointerId);
+            } catch {
+                // 捕获失败不影响后续 move 事件
+            }
+        };
+
+        const moveSeek = (ev) => {
+            if(!seekState.dragging) return;
+            const seconds = secondsFromClientX(ev.clientX);
+            if(seconds === null) return;
+            paintProgress(seconds);
+            sendSeek(seconds);
+        };
+
+        const endSeek = () => {
+            if(!seekState.dragging) return;
+            seekState.dragging = false;
+            progressBarEl?.classList.remove('dragging');
+            if(seekState.pending === null) return;
+            const pending = seekState.pending;
+            seekState.pending = null;
+            window.electron?.ipcRenderer.send('mini-player-seek', Math.round(pending));
+        };
+
+        progressBarEl?.addEventListener('pointerdown', startSeek);
+        progressBarEl?.addEventListener('pointermove', moveSeek);
+        progressBarEl?.addEventListener('pointerup', endSeek);
+        progressBarEl?.addEventListener('pointercancel', endSeek);
+        // 指针移出窗口后松开也要收尾
+        window.addEventListener('pointerup', endSeek);
+        window.addEventListener('blur', endSeek);
+
         const onProgressChange = (now) => {
+            if(seekState.dragging) return; // 拖动中不让 200ms 一次的上报覆盖预览
             if(!now || Number(now) === NaN) return;
             now = Number(now);
             const progress = (now / songTime.value) * 100;

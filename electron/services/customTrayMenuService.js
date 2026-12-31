@@ -20,6 +20,7 @@ class CustomTrayMenuService {
         this.pendingRenderTimer = null;
         this.refreshTimer = null;
         this.idleDestroyTimer = null;
+        this.onMiniPlayerToggle = null;
         this.playbackState = {
             isPlaying: false,
             currentTime: 0
@@ -62,6 +63,11 @@ class CustomTrayMenuService {
             void this.refresh();
         });
 
+    }
+
+    /** 由主进程注入：开关迷你播放器（托盘菜单入口，不依赖主界面可见性） */
+    setMiniPlayerToggle(handler) {
+        this.onMiniPlayerToggle = typeof handler === 'function' ? handler : null;
     }
 
     isVisible() {
@@ -325,6 +331,7 @@ class CustomTrayMenuService {
             nextTrack: t('next-track'),
             checkUpdates: t('check-updates'),
             restartApp: t('restart-app'),
+            miniPlayer: t('mini-player'),
             showHide: t('show-hide'),
             quit: t('quit')
         };
@@ -336,6 +343,7 @@ class CustomTrayMenuService {
             prevTrack: isMac ? 'Alt + Command + Left' : 'Alt + Ctrl + Left',
             playPause: isMac ? 'Alt + Command + Space' : 'Alt + Ctrl + Space',
             nextTrack: isMac ? 'Alt + Command + Right' : 'Alt + Ctrl + Right',
+            miniPlayer: isMac ? 'Option + Command + M' : 'Alt + Ctrl + M',
             showHide: isMac ? 'Command + Shift + S' : 'Ctrl + Shift + S',
             quit: isMac ? 'Command + Q' : 'Ctrl + Q'
         };
@@ -369,6 +377,9 @@ class CustomTrayMenuService {
                 app.isQuitting = true;
                 app.quit();
                 return;
+            case 'mini-player':
+                this.onMiniPlayerToggle?.();
+                break;
             case 'show-hide':
                 if (mainWindow) {
                     if (mainWindow.isVisible()) {
